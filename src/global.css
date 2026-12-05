@@ -1,32 +1,47 @@
-/* Load Excalidraw component CSS from CDN (avoids inlining ~200KB) */
-@import url("https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/prod/index.css");
+/* Bundle Excalidraw component CSS (also includes Assistant UI fonts) */
+@import "@excalidraw/excalidraw/index.css";
 
-/* Load Excalidraw's hand-drawn font from CDN (Excalifont = v0.18 default) */
+/* Bundle Excalifont subsets locally so default CSP (no external requests) works */
 @font-face {
   font-family: "Excalifont";
-  src: url("https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/prod/fonts/Excalifont/Excalifont-Regular-a88b72a24fb54c9f94e3b5fdaa7481c9.woff2") format("woff2");
-  font-display: swap;
-}
-
-/* Preload Excalidraw UI fonts so they're cached before fullscreen mount.
-   Without this, Excalidraw loads them on component init, triggering a font
-   recalculation pass that corrupts text dimensions on first open. */
-@font-face {
-  font-family: "Assistant";
-  src: url("https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/prod/fonts/Assistant/Assistant-Regular.woff2") format("woff2");
-  font-weight: 400;
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-a88b72a24fb54c9f94e3b5fdaa7481c9.woff2") format("woff2");
+  unicode-range: U+20-7e, U+a0-a3, U+a5-a6, U+a8-ab, U+ad-b1, U+b4, U+b6-b8, U+ba-ff, U+131, U+152-153, U+2bc, U+2c6, U+2da, U+2dc, U+304, U+308, U+2013-2014, U+2018-201a, U+201c-201e, U+2020, U+2022, U+2024-2026, U+2030, U+2039-203a, U+20ac, U+2122, U+2212;
   font-display: swap;
 }
 @font-face {
-  font-family: "Assistant";
-  src: url("https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/prod/fonts/Assistant/Assistant-Medium.woff2") format("woff2");
-  font-weight: 500;
+  font-family: "Excalifont";
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-be310b9bcd4f1a43f571c46df7809174.woff2") format("woff2");
+  unicode-range: U+100-130, U+132-137, U+139-149, U+14c-151, U+154-17e, U+192, U+1fc-1ff, U+218-21b, U+237, U+1e80-1e85, U+1ef2-1ef3, U+2113;
   font-display: swap;
 }
 @font-face {
-  font-family: "Assistant";
-  src: url("https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/prod/fonts/Assistant/Assistant-Bold.woff2") format("woff2");
-  font-weight: 700;
+  font-family: "Excalifont";
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-b9dcf9d2e50a1eaf42fc664b50a3fd0d.woff2") format("woff2");
+  unicode-range: U+400-45f, U+490-491, U+2116;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Excalifont";
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-41b173a47b57366892116a575a43e2b6.woff2") format("woff2");
+  unicode-range: U+37e, U+384-38a, U+38c, U+38e-393, U+395-3a1, U+3a3-3a8, U+3aa-3cf, U+3d7;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Excalifont";
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-3f2c5db56cc93c5a6873b1361d730c16.woff2") format("woff2");
+  unicode-range: U+2c7, U+2d8-2d9, U+2db, U+2dd, U+302, U+306-307, U+30a-30c, U+326-328, U+212e, U+2211, U+fb01-fb02;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Excalifont";
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-349fac6ca4700ffec595a7150a0d1e1d.woff2") format("woff2");
+  unicode-range: U+462-463, U+472-475, U+4d8-4d9, U+4e2-4e3, U+4e6-4e9, U+4ee-4ef;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Excalifont";
+  src: url("../node_modules/@excalidraw/excalidraw/dist/prod/fonts/Excalifont/Excalifont-Regular-623ccf21b21ef6b3a0d87738f77eb071.woff2") format("woff2");
+  unicode-range: U+300-301, U+303;
   font-display: swap;
 }
 
@@ -35,7 +50,7 @@
 }
 
 html, body, #root {
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   font-size: 1rem;
   margin: 0;
   padding: 0;
@@ -44,20 +59,27 @@ html, body, #root {
 
 /* Light theme (default) */
 :root {
-  --text-color: #1a1a1a;
-  --text-muted: #666666;
-  --border-color: #e5e5e5;
-  --bg-color: #ffffff;
+  --text-color: var(--color-text-primary, #1a1a1a);
+  --text-muted: var(--color-text-secondary, #666666);
+  --border-color: var(--color-border-primary, #e5e5e5);
+  --bg-color: var(--color-background-primary, #ffffff);
 }
 
 /* Dark theme */
 @media (prefers-color-scheme: dark) {
-  :root {
-    --text-color: #e5e5e5;
-    --text-muted: #a0a0a0;
-    --border-color: #444444;
-    --bg-color: #1a1a1a;
+  :root:not([data-theme="light"]) {
+    --text-color: var(--color-text-primary, #e5e5e5);
+    --text-muted: var(--color-text-secondary, #a0a0a0);
+    --border-color: var(--color-border-primary, #444444);
+    --bg-color: var(--color-background-primary, #1a1a1a);
   }
+}
+
+[data-theme="dark"] {
+  --text-color: var(--color-text-primary, #e5e5e5);
+  --text-muted: var(--color-text-secondary, #a0a0a0);
+  --border-color: var(--color-border-primary, #444444);
+  --bg-color: var(--color-background-primary, #1a1a1a);
 }
 
 body {
@@ -80,12 +102,19 @@ body {
   z-index: 9999;
 }
 
-.main.fullscreen .excalidraw-container {
+.main.editing {
+  width: 100%;
+  background: var(--bg-color, #ffffff);
+}
+
+.main.fullscreen .excalidraw-container,
+.main.editing .excalidraw-container {
   height: 100%;
 }
 
-/* Hide library button in fullscreen editor */
-.main.fullscreen .default-sidebar-trigger {
+/* Hide library button in embedded editor */
+.main.fullscreen .default-sidebar-trigger,
+.main.editing .default-sidebar-trigger {
   display: none !important;
 }
 

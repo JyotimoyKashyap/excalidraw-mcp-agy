@@ -1,0 +1,21 @@
+{
+  "name": "excalidraw",
+  "displayName": "Excalidraw",
+  "version": "0.3.2",
+  "description": "Create, stream, and interactively edit hand-drawn Excalidraw diagrams inside Antigravity conversations, the side pane, and the sidebar.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Draw an architecture diagram of a microservices backend with an API gateway, auth service, and database",
+    "Create a sequence diagram showing how OAuth 2.0 authorization code flow works",
+    "Open the Excalidraw canvas so I can sketch and edit a diagram"
+  ],
+  "author": {
+    "name": "Anton Pidkuiko",
+    "url": "https://github.com/antonpk1"
+  },
+  "homepage": "https://github.com/antonpk1/excalidraw-mcp-app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/antonpk1/excalidraw-mcp-app.git"
+  }
+}

@@ -1,18 +1,11 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 
-const DEBOUNCE_MS = 2000;
+const DEBOUNCE_MS = 400;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let initialSnapshot: string | null = null;
+let lastSavedSnapshot: string | null = null;
 let initialElementsById: Map<string, any> = new Map();
-let storageKey: string | null = null;
 let checkpointId: string | null = null;
-
-/**
- * Set the localStorage key for this widget instance (use viewUUID or tool-call-derived ID).
- */
-export function setStorageKey(key: string) {
-  storageKey = `excalidraw:${key}`;
-}
 
 /**
  * Set the checkpoint key for saving state snapshots.
@@ -27,6 +20,7 @@ export function setCheckpointId(id: string) {
  */
 export function captureInitialElements(elements: readonly any[]) {
   initialSnapshot = JSON.stringify(elements.map((el: any) => el.id + ":" + (el.version ?? 0)));
+  lastSavedSnapshot = initialSnapshot;
   initialElementsById = new Map(elements.map((el: any) => [el.id, el]));
 }
 
@@ -63,61 +57,82 @@ function computeDiff(current: any[]): string {
   return `User edited diagram${cpRef}. ${parts.join(". ")}`;
 }
 
-/**
- * Load persisted elements from localStorage (if any).
- */
-export function loadPersistedElements(): any[] | null {
-  if (!storageKey) return null;
-  try {
-    const stored = localStorage.getItem(storageKey);
-    if (!stored) return null;
-    return JSON.parse(stored);
-  } catch {
-    return null;
-  }
-}
-
 /** Latest edited elements (kept in sync without triggering React re-renders). */
 let latestEditedElements: any[] | null = null;
 
 /**
  * Get the latest user-edited elements (or null if no edits were made).
- * Call this when exiting fullscreen to sync edits back to React state.
+ * Call this when exiting the editor to sync edits back to React state.
  */
 export function getLatestEditedElements(): any[] | null {
   return latestEditedElements;
 }
 
 /**
- * Excalidraw onChange handler. Persists to localStorage and sends updated
- * elements JSON to model context — only when user actually changed something
- * (debounced). Does NOT call setState to avoid infinite re-render loops.
+ * Reset cached edited state when switching to a new diagram/checkpoint.
  */
-export function onEditorChange(app: App, elements: readonly any[]) {
-  const currentSnapshot = JSON.stringify(elements.map((el: any) => el.id + ":" + (el.version ?? 0)));
-  if (currentSnapshot === initialSnapshot) return;
+export function resetEditContext(): void {
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
+  }
+  latestEditedElements = null;
+  initialSnapshot = null;
+  lastSavedSnapshot = null;
+  initialElementsById = new Map();
+}
 
-  const live = [...elements].filter((el: any) => !el.isDeleted);
-  latestEditedElements = live;
-
-  if (timer) clearTimeout(timer);
-  timer = setTimeout(() => {
-    if (storageKey) {
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(live));
-      } catch {}
-    }
-    if (checkpointId) {
-      app.callServerTool({
-        name: "save_checkpoint",
-        arguments: { id: checkpointId, data: JSON.stringify({ elements: live }) },
-      }).catch(() => {});
-    }
+function persistEdits(app: App, live: any[], snapshot: string) {
+  lastSavedSnapshot = snapshot;
+  if (checkpointId) {
+    app.callServerTool({
+      name: "save_checkpoint",
+      arguments: {
+        id: checkpointId,
+        data: JSON.stringify({ elements: live, updatedByUser: true }),
+      },
+    }).catch(() => {});
+  }
+  if (app.getHostCapabilities?.()?.updateModelContext) {
     const diff = computeDiff(live);
     if (diff) {
       app.updateModelContext({
         content: [{ type: "text", text: diff }],
       }).catch(() => {});
     }
+  }
+}
+
+/**
+ * Flush any pending debounced edits immediately (e.g. when toggling out of editor).
+ */
+export function flushPendingEdits(app: App): void {
+  if (!timer || !latestEditedElements) return;
+  clearTimeout(timer);
+  timer = null;
+  const snapshot = JSON.stringify(
+    latestEditedElements.map((el: any) => el.id + ":" + (el.version ?? 0)),
+  );
+  if (snapshot !== lastSavedSnapshot) {
+    persistEdits(app, latestEditedElements, snapshot);
+  }
+}
+
+/**
+ * Excalidraw onChange handler. Eagerly persists to the server checkpoint and
+ * updates model context (when supported by the host surface) when the user
+ * modifies elements. Does NOT call setState to avoid infinite re-render loops.
+ */
+export function onEditorChange(app: App, elements: readonly any[]) {
+  const currentSnapshot = JSON.stringify(elements.map((el: any) => el.id + ":" + (el.version ?? 0)));
+  if (currentSnapshot === initialSnapshot || currentSnapshot === lastSavedSnapshot) return;
+
+  const live = [...elements].filter((el: any) => !el.isDeleted);
+  latestEditedElements = live;
+
+  if (timer) clearTimeout(timer);
+  timer = setTimeout(() => {
+    timer = null;
+    persistEdits(app, live, currentSnapshot);
   }, DEBOUNCE_MS);
 }

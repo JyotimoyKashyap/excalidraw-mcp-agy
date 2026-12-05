@@ -1,10 +1,10 @@
 import { useApp } from "@modelcontextprotocol/ext-apps/react";
-import type { App } from "@modelcontextprotocol/ext-apps";
-import {  Excalidraw, exportToSvg, convertToExcalidrawElements, restore, CaptureUpdateAction, FONT_FAMILY, serializeAsJSON, MainMenu } from "@excalidraw/excalidraw";
+import { applyDocumentTheme, applyHostStyleVariables, type App } from "@modelcontextprotocol/ext-apps";
+import { Excalidraw, exportToSvg, convertToExcalidrawElements, restore, CaptureUpdateAction, FONT_FAMILY, serializeAsJSON, MainMenu } from "@excalidraw/excalidraw";
 import morphdom from "morphdom";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { initPencilAudio, playStroke } from "./pencil-audio";
-import { captureInitialElements, onEditorChange, setStorageKey, loadPersistedElements, getLatestEditedElements, setCheckpointId } from "./edit-context";
+import { captureInitialElements, flushPendingEdits, getLatestEditedElements, onEditorChange, resetEditContext, setCheckpointId } from "./edit-context";
 import "./global.css";
 
 // ============================================================
@@ -245,6 +245,10 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
   const svgRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<any[]>([]);
   const restoredRef = useRef<{ id: string; elements: any[] } | null>(null);
+  const sawPartialRef = useRef(false);
+  const lastFinalStrRef = useRef<string | null>(null);
+  const playbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playbackRunIdRef = useRef(0);
   const [, setCount] = useState(0);
 
   // Init pencil audio on first mount
@@ -267,11 +271,12 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
     return () => observer.disconnect();
   }, [displayMode]);
 
-  // Font preloading — ensure Virgil is loaded before first export
+  // Font preloading — ensure Excalifont is loaded before first export without
+  // failing if Excalidraw registers fallback CDN FontFaces blocked by host CSP.
   const fontsReady = useRef<Promise<void> | null>(null);
   const ensureFontsLoaded = useCallback(() => {
     if (!fontsReady.current) {
-      fontsReady.current = document.fonts.load('20px Excalifont').then(() => {});
+      fontsReady.current = document.fonts.load('20px Excalifont').then(() => {}, () => {});
     }
     return fontsReady.current;
   }, []);
@@ -331,9 +336,13 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
     }
   }, [applyViewBox]);
 
-  // Cleanup animation on unmount
+  // Cleanup animations and client-side playback timers on unmount
   useEffect(() => {
-    return () => { if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current); };
+    return () => {
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      if (playbackTimerRef.current) clearTimeout(playbackTimerRef.current);
+      playbackRunIdRef.current++;
+    };
   }, []);
 
   const renderSvgPreview = useCallback(async (els: any[], viewport: ViewportRect | null, baseElements?: any[]) => {
@@ -418,10 +427,10 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
         // Apply user zoom on top of the fixed viewBox
         applyZoom();
       }
-    } catch {
-      // export can fail on partial/malformed elements
+    } catch (err) {
+      fsLog(`renderSvgPreview error: ${err}`);
     }
-  }, [applyViewBox, animateViewBox, applyZoom]);
+  }, [applyViewBox, animateViewBox, applyZoom, ensureFontsLoaded]);
 
   useEffect(() => {
     if (!toolInput) return;
@@ -432,15 +441,28 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
     const str = typeof raw === "string" ? raw : JSON.stringify(raw);
 
     if (isFinal) {
-      // Final input — parse complete JSON, render ALL elements
+      if (editedElements) return;
+      if (lastFinalStrRef.current === str) return;
+      lastFinalStrRef.current = str;
+
+      if (playbackTimerRef.current) {
+        clearTimeout(playbackTimerRef.current);
+        playbackTimerRef.current = null;
+      }
+      const runId = ++playbackRunIdRef.current;
+
+      // Final input — parse complete JSON
       const parsed = parsePartialElements(str);
       let { viewport, drawElements, restoreId, deleteIds } = extractViewportAndElements(parsed);
+      const shouldReplay = !sawPartialRef.current && parsed.length > 1;
+      sawPartialRef.current = false;
 
-      // Load checkpoint base if restoring (async — from server)
-      let base: any[] | undefined;
       const doFinal = async () => {
+        // Load checkpoint base if restoring (async — from server)
+        let base: any[] | undefined;
         if (restoreId && loadCheckpoint) {
           const saved = await loadCheckpoint(restoreId);
+          if (runId !== playbackRunIdRef.current) return;
           if (saved) {
             base = saved.elements;
             // Extract camera from base as fallback
@@ -451,27 +473,77 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
             // Convert base with convertRawElements (handles both raw and already-converted)
             base = convertRawElements(base);
           }
-          if (base && deleteIds.size > 0) {
-            base = base.filter((el: any) => !deleteIds.has(el.id) && !deleteIds.has(el.containerId));
-          }
         }
 
-        latestRef.current = drawElements;
-        // Convert new elements for fullscreen editor
-        const convertedNew = convertRawElements(drawElements);
+        const filteredFinalBase = (base && deleteIds.size > 0)
+          ? base.filter((el: any) => !deleteIds.has(el.id) && !deleteIds.has(el.containerId))
+          : base;
 
-        // Merge base (converted) + new converted
-        const allConverted = base ? [...base, ...convertedNew] : convertedNew;
+        latestRef.current = drawElements;
+        const convertedNew = convertRawElements(drawElements);
+        const allConverted = filteredFinalBase ? [...filteredFinalBase, ...convertedNew] : convertedNew;
         captureInitialElements(allConverted);
-        // Only set elements if user hasn't edited yet (editedElements means user edits exist)
-        if (!editedElements) onElements?.(allConverted);
-        if (!editedElements) renderSvgPreview(drawElements, viewport, base);
+        onElements?.(allConverted);
+
+        if (!shouldReplay) {
+          renderSvgPreview(drawElements, viewport, filteredFinalBase);
+          return;
+        }
+
+        // Progressive client-side draw-on playback when host delivers final args without partials
+        const stepDelayMs = Math.max(35, Math.min(130, Math.floor(2400 / parsed.length)));
+        let stepIndex = 0;
+
+        const playNext = () => {
+          if (runId !== playbackRunIdRef.current) return;
+          while (stepIndex < parsed.length && parsed[stepIndex]?.type === "restoreCheckpoint") {
+            stepIndex++;
+          }
+          if (stepIndex >= parsed.length) {
+            renderSvgPreview(drawElements, viewport, filteredFinalBase);
+            return;
+          }
+
+          stepIndex++;
+          const currentItem = parsed[stepIndex - 1];
+          const slice = parsed.slice(0, stepIndex);
+          const { viewport: stepVP, drawElements: stepDraw, deleteIds: stepDeletes } = extractViewportAndElements(slice);
+          const resolvedStepVP = stepVP ?? viewport;
+          const stepBase = (base && stepDeletes.size > 0)
+            ? base.filter((el: any) => !stepDeletes.has(el.id) && !stepDeletes.has(el.containerId))
+            : base;
+
+          if (currentItem?.type !== "cameraUpdate" && currentItem?.type !== "delete") {
+            playStroke(currentItem?.type ?? "rectangle");
+          }
+
+          if (stepIndex >= parsed.length) {
+            // Final step: render crisp final diagram with original seeds
+            renderSvgPreview(drawElements, viewport, filteredFinalBase);
+            return;
+          }
+
+          const jittered = stepDraw.map((el: any) => ({ ...el, seed: Math.floor(Math.random() * 1e9) }));
+          renderSvgPreview(jittered, resolvedStepVP, stepBase);
+
+          const delay = currentItem?.type === "cameraUpdate" ? Math.min(stepDelayMs, 60) : stepDelayMs;
+          playbackTimerRef.current = setTimeout(playNext, delay);
+        };
+
+        playNext();
       };
       doFinal();
       return;
     }
 
     // Partial input — drop last (potentially incomplete) element
+    lastFinalStrRef.current = null;
+    if (playbackTimerRef.current) {
+      clearTimeout(playbackTimerRef.current);
+      playbackTimerRef.current = null;
+    }
+    playbackRunIdRef.current++;
+
     const parsed = parsePartialElements(str);
 
     // Extract restoreCheckpoint and delete before dropping last (they're small, won't be incomplete)
@@ -512,6 +584,7 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
       }
 
       if (drawElements.length > 0 && drawElements.length !== latestRef.current.length) {
+        sawPartialRef.current = true;
         // Play pencil sound for each new element
         const prevCount = latestRef.current.length;
         for (let i = prevCount; i < drawElements.length; i++) {
@@ -522,12 +595,13 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
         const jittered = drawElements.map((el: any) => ({ ...el, seed: Math.floor(Math.random() * 1e9) }));
         renderSvgPreview(jittered, viewport, base);
       } else if (base && base.length > 0 && latestRef.current.length === 0) {
+        sawPartialRef.current = true;
         // First render: show restored base before new elements stream in
         renderSvgPreview([], viewport, base);
       }
     };
     doStream();
-  }, [toolInput, isFinal, renderSvgPreview]);
+  }, [toolInput, isFinal, editedElements, renderSvgPreview, onElements, loadCheckpoint]);
 
   // Render already-converted elements directly (skip convertToExcalidrawElements)
   useEffect(() => {
@@ -568,9 +642,11 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
             applyZoom();
           }
         }
-      } catch {}
+      } catch (err) {
+        fsLog(`editedElements exportToSvg error: ${err}`);
+      }
     })();
-  }, [editedElements, applyZoom]);
+  }, [editedElements, applyZoom, ensureFontsLoaded]);
 
   // Zoom: pinch-to-zoom / Ctrl+scroll, pan when zoomed, double-click to reset
   useEffect(() => {
@@ -652,56 +728,96 @@ const excalidrawLogo = <svg
   const discordIcon = <svg focusable="false" role="img" viewBox="0 0 20 20"  fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><g stroke-width="1.25"><path d="M7.5 10.833a.833.833 0 1 0 0-1.666.833.833 0 0 0 0 1.666ZM12.5 10.833a.833.833 0 1 0 0-1.666.833.833 0 0 0 0 1.666ZM6.25 6.25c2.917-.833 4.583-.833 7.5 0M5.833 13.75c2.917.833 5.417.833 8.334 0"></path><path d="M12.917 14.167c0 .833 1.25 2.5 1.666 2.5 1.25 0 2.361-1.39 2.917-2.5.556-1.39.417-4.861-1.25-9.584-1.214-.846-2.5-1.116-3.75-1.25l-.833 2.084M7.083 14.167c0 .833-1.13 2.5-1.526 2.5-1.191 0-2.249-1.39-2.778-2.5-.529-1.39-.397-4.861 1.19-9.584 1.157-.846 2.318-1.116 3.531-1.25l.833 2.084"></path></g></svg>
 
 
-export function ExcalidrawAppCore({ app }: { app: App }) {
+export interface BufferedMcpEvents {
+  toolInput: any;
+  inputIsFinal: boolean;
+  toolResult: any;
+  hostContext: any;
+  listeners: Set<() => void>;
+}
+
+function applyThemeAndStyles(ctx: any) {
+  if (!ctx) return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+}
+
+export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedEvents?: BufferedMcpEvents }) {
   const [toolInput, setToolInput] = useState<any>(null);
   const [inputIsFinal, setInputIsFinal] = useState(false);
+  const [hasToolResult, setHasToolResult] = useState(false);
   const [displayMode, setDisplayMode] = useState<"inline" | "fullscreen">("inline");
+  const [isEditing, setIsEditing] = useState(false);
   const [elements, setElements] = useState<any[]>([]);
   const [userEdits, setUserEdits] = useState<any[] | null>(null);
   const [containerHeight, setContainerHeight] = useState<number | null>(null);
+  const [containerMaxHeight, setContainerMaxHeight] = useState<number | null>(null);
   const [safeAreaInsets, setSafeAreaInsets] = useState<{ top: number; right: number; bottom: number; left: number } | null>(null);
   const [isNarrow, setIsNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 640px)").matches);
   const [editorReady, setEditorReady] = useState(false);
   const [excalidrawApi, setExcalidrawApi] = useState<any>(null);
   const [editorSettled, setEditorSettled] = useState(false);
-  const appRef = useRef<App | null>(null);
+  const appRef = useRef<App | null>(app);
   const svgViewportRef = useRef<ViewportRect | null>(null);
   const elementsRef = useRef<any[]>([]);
+  const excalidrawApiRef = useRef<any>(null);
   const checkpointIdRef = useRef<string | null>(null);
+  const lastToolInputRef = useRef<any>(null);
+  const lastToolInputFinalRef = useRef<boolean>(false);
+  const lastToolResultRef = useRef<any>(null);
+  const lastRawElementsRef = useRef<string | null>(null);
 
-  const toggleFullscreen = useCallback(async () => {
-    if (!appRef.current) return;
-    const newMode = displayMode === "fullscreen" ? "inline" : "fullscreen";
-    fsLog(`toggle: ${displayMode}→${newMode}`);
-    // Sync edited elements before leaving fullscreen
-    if (newMode === "inline") {
+  const toggleEdit = useCallback(async () => {
+    const currentApp = appRef.current;
+    if (!currentApp) return;
+
+    if (isEditing) {
+      // Exiting editor: flush pending edits and sync back to SVG preview
+      flushPendingEdits(currentApp);
       const edited = getLatestEditedElements();
       if (edited) {
-            setElements(edited);
+        setElements(edited);
         setUserEdits(edited);
       }
+      if (displayMode === "fullscreen") {
+        try {
+          const result = await currentApp.requestDisplayMode({ mode: "inline" });
+          setDisplayMode(result.mode as "inline" | "fullscreen");
+        } catch (err) {
+          fsLog(`requestDisplayMode(inline) FAILED: ${err}`);
+          setDisplayMode("inline");
+        }
+      }
+      setIsEditing(false);
+      return;
     }
-    try {
-      const result = await appRef.current.requestDisplayMode({ mode: newMode });
-      fsLog(`requestDisplayMode result: ${result.mode}`);
-      setDisplayMode(result.mode as "inline" | "fullscreen");
-    } catch (err) {
-      fsLog(`requestDisplayMode FAILED: ${err}`);
+
+    // Entering editor: use fullscreen only when the host explicitly supports it
+    const availableModes = (currentApp.getHostContext() as any)?.availableDisplayModes as string[] | undefined;
+    if (availableModes?.includes("fullscreen")) {
+      try {
+        const result = await currentApp.requestDisplayMode({ mode: "fullscreen" });
+        fsLog(`requestDisplayMode(fullscreen) result: ${result.mode}`);
+        setDisplayMode(result.mode as "inline" | "fullscreen");
+      } catch (err) {
+        fsLog(`requestDisplayMode(fullscreen) FAILED: ${err}`);
+      }
     }
-  }, [displayMode, elements.length, inputIsFinal]);
+    setIsEditing(true);
+  }, [isEditing, displayMode]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && displayMode === "fullscreen") toggleFullscreen();
+      if (e.key === "Escape" && displayMode === "fullscreen" && isEditing) {
+        toggleEdit();
+      }
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [displayMode, toggleFullscreen]);
+  }, [displayMode, isEditing, toggleEdit]);
 
   // Preload ALL Excalidraw fonts on first mount (inline mode) so they're
-  // cached before fullscreen. Without this, Excalidraw's component init
-  // downloads Assistant fonts, triggering a font recalc that corrupts
-  // text dimensions measured with not-yet-loaded Excalifont.
+  // cached before editor mount.
   useEffect(() => {
     Promise.all([
       document.fonts.load('20px Excalifont'),
@@ -711,34 +827,54 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
     ]).catch(() => {});
   }, []);
 
-  // Set explicit height on html/body in fullscreen (position:fixed doesn't give body height in iframes)
+  // Compute target height for editor mode (fullscreen or inline/side-pane)
+  const inlineEditorHeight = containerHeight
+    ? containerHeight
+    : containerMaxHeight
+      ? Math.min(800, containerMaxHeight)
+      : null;
+
   useEffect(() => {
     if (displayMode === "fullscreen" && containerHeight) {
       const h = `${containerHeight}px`;
       document.documentElement.style.height = h;
       document.body.style.height = h;
+    } else if (isEditing) {
+      const h = inlineEditorHeight ? `${inlineEditorHeight}px` : "100vh";
+      document.documentElement.style.height = h;
+      document.body.style.height = h;
+      if (inlineEditorHeight) {
+        try { app.sendSizeChanged?.({ height: inlineEditorHeight }); } catch {}
+      }
     } else {
       document.documentElement.style.height = "";
       document.body.style.height = "";
     }
-  }, [displayMode, containerHeight]);
+  }, [app, displayMode, isEditing, containerHeight, inlineEditorHeight]);
 
-  // Mount editor when entering fullscreen
+  // Mount editor when entering edit mode
   useEffect(() => {
-    if (displayMode !== "fullscreen") {
+    if (!isEditing) {
       setEditorReady(false);
       setExcalidrawApi(null);
+      excalidrawApiRef.current = null;
       setEditorSettled(false);
       return;
     }
+    let cancelled = false;
     (async () => {
       await document.fonts.ready;
-      setTimeout(() => setEditorReady(true), 200);
+      if (!cancelled) {
+        setTimeout(() => {
+          if (!cancelled) setEditorReady(true);
+        }, 150);
+      }
     })();
-  }, [displayMode]);
+    return () => { cancelled = true; };
+  }, [isEditing]);
 
   // After editor mounts: refresh text dimensions, then reveal
-  const mountEditor = displayMode === "fullscreen" && inputIsFinal && elements.length > 0 && editorReady;
+  const mountEditor = isEditing && (inputIsFinal || hasToolResult) && editorReady;
   useEffect(() => {
     if (!mountEditor || !excalidrawApi) return;
     if (editorSettled) return; // already revealed, don't redo
@@ -759,80 +895,174 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
           elements: fixed,
           captureUpdate: CaptureUpdateAction.NEVER,
         });
+        try {
+          api.scrollToContent?.(fixed, { fitToViewport: true });
+        } catch {}
       }
       requestAnimationFrame(() => setEditorSettled(true));
     };
 
-    const timer = setTimeout(settle, 200);
+    const timer = setTimeout(settle, 150);
     return () => clearTimeout(timer);
   }, [mountEditor, excalidrawApi, editorSettled]);
 
-  // Keep elementsRef in sync for ontoolresult handler (which captures closure once)
+  // Keep elementsRef in sync
   useEffect(() => { elementsRef.current = elements; }, [elements]);
 
-  // Set up MCP event handlers when app is provided
+  // Handlers for host context, tool input, and tool result
+  const handleHostContext = useCallback((ctx: any) => {
+    if (!ctx) return;
+    applyThemeAndStyles(ctx);
+    if (ctx.containerDimensions?.height) {
+      setContainerHeight(ctx.containerDimensions.height);
+    }
+    if (ctx.containerDimensions?.maxHeight) {
+      setContainerMaxHeight(ctx.containerDimensions.maxHeight);
+    }
+    if (ctx.safeAreaInsets) {
+      setSafeAreaInsets(ctx.safeAreaInsets);
+    }
+    if (ctx.displayMode) {
+      fsLog(`hostContextChanged: displayMode=${ctx.displayMode}`);
+      if (ctx.displayMode === "inline" && displayMode === "fullscreen") {
+        flushPendingEdits(app);
+        const edited = getLatestEditedElements();
+        if (edited) {
+          setElements(edited);
+          setUserEdits(edited);
+        }
+        setIsEditing(false);
+      }
+      setDisplayMode(ctx.displayMode as "inline" | "fullscreen");
+    }
+  }, [app, displayMode]);
+
+  const handleToolInput = useCallback((args: any, final: boolean) => {
+    const raw = args?.elements;
+    if (raw) {
+      const rawKey = typeof raw === "string" ? raw : JSON.stringify(raw);
+      if (final && rawKey !== lastRawElementsRef.current) {
+        // New diagram tool call — reset prior edits and exit editor so draw-on playback shows
+        lastRawElementsRef.current = rawKey;
+        resetEditContext();
+        setUserEdits(null);
+        setIsEditing(false);
+      } else if (!final && lastRawElementsRef.current && !rawKey.startsWith(lastRawElementsRef.current.slice(0, 24))) {
+        resetEditContext();
+        setUserEdits(null);
+        setIsEditing(false);
+      }
+    }
+    setInputIsFinal(final);
+    setToolInput(args);
+  }, []);
+
+  const handleToolResult = useCallback(async (result: any) => {
+    setHasToolResult(true);
+    const sc = result?.structuredContent as { checkpointId?: string; openEditor?: boolean } | undefined;
+    const cpId = sc?.checkpointId;
+    if (!cpId) return;
+
+    checkpointIdRef.current = cpId;
+    setCheckpointId(cpId);
+
+    try {
+      const cpResult = await app.callServerTool({
+        name: "read_checkpoint",
+        arguments: { id: cpId },
+      });
+      const text = (cpResult.content?.[0] as any)?.text;
+      if (text) {
+        const saved = JSON.parse(text) as { elements?: any[]; updatedByUser?: boolean };
+        const savedEls = saved?.elements ?? [];
+        if (sc?.openEditor) {
+          const prepared = saved?.updatedByUser ? savedEls : convertRawElements(savedEls);
+          resetEditContext();
+          captureInitialElements(prepared);
+          elementsRef.current = prepared;
+          setElements(prepared);
+          setUserEdits(prepared);
+          if (excalidrawApiRef.current) {
+            excalidrawApiRef.current.updateScene({
+              elements: prepared,
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }
+          setIsEditing(true);
+        } else if (saved?.updatedByUser && savedEls.length > 0) {
+          // Restore prior manual edits when reopening a previously edited conversation view
+          captureInitialElements(savedEls);
+          elementsRef.current = savedEls;
+          setElements(savedEls);
+          setUserEdits(savedEls);
+        }
+      } else if (sc?.openEditor) {
+        resetEditContext();
+        captureInitialElements([]);
+        elementsRef.current = [];
+        setElements([]);
+        setUserEdits([]);
+        setIsEditing(true);
+      }
+    } catch (err) {
+      fsLog(`read_checkpoint on result failed: ${err}`);
+      if (sc?.openEditor) {
+        setIsEditing(true);
+      }
+    }
+  }, [app]);
+
+  // Connect buffered pre-connect events (production) or attach handlers directly (dev mock)
   useEffect(() => {
     appRef.current = app;
     _logFn = (msg) => { try { app.sendLog({ level: "info", logger: "FS", data: msg }); } catch {} };
 
-    // Capture initial container dimensions + safe area insets
-    const initCtx = app.getHostContext() as any;
-    if (initCtx?.containerDimensions?.height) setContainerHeight(initCtx.containerDimensions.height);
-    if (initCtx?.safeAreaInsets) setSafeAreaInsets(initCtx.safeAreaInsets);
+    const initCtx = app.getHostContext?.() as any;
+    if (initCtx) handleHostContext(initCtx);
 
-    app.onhostcontextchanged = (ctx: any) => {
-      if (ctx.containerDimensions?.height) {
-        setContainerHeight(ctx.containerDimensions.height);
-      }
-      if (ctx.safeAreaInsets) {
-        setSafeAreaInsets(ctx.safeAreaInsets);
-      }
-      if (ctx.displayMode) {
-        fsLog(`hostContextChanged: displayMode=${ctx.displayMode}`);
-        // Sync edited elements when host exits fullscreen
-        if (ctx.displayMode === "inline") {
-          const edited = getLatestEditedElements();
-          if (edited) {
-            setElements(edited);
-            setUserEdits(edited);
-          }
+    if (bufferedEvents) {
+      const syncFromBuffer = () => {
+        if (bufferedEvents.hostContext) {
+          handleHostContext(bufferedEvents.hostContext);
         }
-        setDisplayMode(ctx.displayMode as "inline" | "fullscreen");
-      }
-    };
+        if (
+          bufferedEvents.toolInput &&
+          (bufferedEvents.toolInput !== lastToolInputRef.current ||
+            bufferedEvents.inputIsFinal !== lastToolInputFinalRef.current)
+        ) {
+          lastToolInputRef.current = bufferedEvents.toolInput;
+          lastToolInputFinalRef.current = bufferedEvents.inputIsFinal;
+          handleToolInput(bufferedEvents.toolInput, bufferedEvents.inputIsFinal);
+        }
+        if (bufferedEvents.toolResult && bufferedEvents.toolResult !== lastToolResultRef.current) {
+          lastToolResultRef.current = bufferedEvents.toolResult;
+          handleToolResult(bufferedEvents.toolResult);
+        }
+      };
 
+      bufferedEvents.listeners.add(syncFromBuffer);
+      syncFromBuffer();
+      return () => {
+        bufferedEvents.listeners.delete(syncFromBuffer);
+      };
+    }
+
+    // Dev mode fallback (mock app passed directly without ExcalidrawApp wrapper)
+    app.onhostcontextchanged = (ctx: any) => handleHostContext(ctx);
     app.ontoolinputpartial = async (input) => {
       const args = (input as any)?.arguments || input;
-      setInputIsFinal(false);
-      setToolInput(args);
+      handleToolInput(args, false);
     };
-
     app.ontoolinput = async (input) => {
       const args = (input as any)?.arguments || input;
-      setInputIsFinal(true);
-      setToolInput(args);
+      handleToolInput(args, true);
     };
-
     app.ontoolresult = (result: any) => {
-      const cpId = (result.structuredContent as { checkpointId?: string })?.checkpointId;
-      if (cpId) {
-        checkpointIdRef.current = cpId;
-        setCheckpointId(cpId);
-        // Use checkpointId as localStorage key for persisting user edits
-        setStorageKey(cpId);
-        // Check for persisted edits from a previous fullscreen session
-        const persisted = loadPersistedElements();
-        if (persisted && persisted.length > 0) {
-          elementsRef.current = persisted;
-          setElements(persisted);
-          setUserEdits(persisted);
-        }
-      }
+      handleToolResult(result);
     };
-
     app.onteardown = async () => ({});
     app.onerror = (err) => console.error("[Excalidraw] Error:", err);
-  }, [app]);
+  }, [app, bufferedEvents, handleHostContext, handleToolInput, handleToolResult]);
 
   // Track narrow viewport for mobile layout adjustments
   useEffect(() => {
@@ -861,9 +1091,42 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
     }
   }, [displayMode, isNarrow, safeAreaInsets]);
 
+  const handleDiagramElements = useCallback((els: any[]) => {
+    elementsRef.current = els;
+    setElements(els);
+  }, []);
+
+  const handleDiagramViewport = useCallback((vp: ViewportRect) => {
+    svgViewportRef.current = vp;
+  }, []);
+
+  const handleLoadCheckpoint = useCallback(async (id: string) => {
+    if (!appRef.current) return null;
+    try {
+      const result = await appRef.current.callServerTool({ name: "read_checkpoint", arguments: { id } });
+      const text = (result.content[0] as any)?.text;
+      if (!text) return null;
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const mainClassName = displayMode === "fullscreen"
+    ? "main fullscreen"
+    : isEditing
+      ? "main editing"
+      : "main";
+
+  const mainStyle = displayMode === "fullscreen" && containerHeight
+    ? { height: containerHeight }
+    : isEditing
+      ? { height: inlineEditorHeight ? `${inlineEditorHeight}px` : "100vh" }
+      : undefined;
+
   return (
-    <main className={`main${displayMode === "fullscreen" ? " fullscreen" : ""}`} style={displayMode === "fullscreen" && containerHeight ? { height: containerHeight } : undefined}>
-      {displayMode === "inline" && (
+    <main className={mainClassName} style={mainStyle}>
+      {!isEditing && (
         <div className="toolbar">
           <ShareButton
                 onConfirm={async () => {
@@ -877,8 +1140,8 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
 
           <button
             className="app-button"
-            onClick={toggleFullscreen}
-            title="Enter fullscreen"
+            onClick={toggleEdit}
+            title="Edit diagram"
           >
             <span>Edit</span>
             <ExpandIcon />
@@ -895,22 +1158,33 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
           inset: editorSettled ? undefined : 0,
         }}>
           <Excalidraw
-            excalidrawAPI={(api) => { setExcalidrawApi(api); fsLog(`excalidrawAPI set`); }}
+            excalidrawAPI={(api) => { excalidrawApiRef.current = api; setExcalidrawApi(api); fsLog(`excalidrawAPI set`); }}
             initialData={{ elements: elements as any, scrollToContent: true }}
             theme="light"
             onChange={(els) => onEditorChange(app, els)}
             renderTopRightUI={isNarrow ? undefined : () => (
-              <ShareButton
-                onConfirm={async () => {
-                  if (excalidrawApi) {
-                    const elements = excalidrawApi.getSceneElements();
-                    const appState = excalidrawApi.getAppState();
-                    const files = excalidrawApi.getFiles();
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <ShareButton
+                  onConfirm={async () => {
+                    if (excalidrawApi) {
+                      const els = excalidrawApi.getSceneElements();
+                      const appState = excalidrawApi.getAppState();
+                      const files = excalidrawApi.getFiles();
 
-                    await shareToExcalidraw({ elements, appState, files }, app);
-                  }
-                }}
-              />
+                      await shareToExcalidraw({ elements: els, appState, files }, app);
+                    }
+                  }}
+                />
+                {displayMode !== "fullscreen" && (
+                  <button
+                    className="app-button"
+                    onClick={toggleEdit}
+                    title="Return to diagram preview"
+                  >
+                    <span>Done</span>
+                  </button>
+                )}
+              </div>
             )}
           >
             <MainMenu>
@@ -957,18 +1231,27 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
             </MainMenu >
           </Excalidraw>
           {isNarrow && (
-            <div className="mobile-share-slot">
+            <div className="mobile-share-slot" style={{ display: "flex", gap: 6 }}>
               <ShareButton
                 compact
                 onConfirm={async () => {
                   if (excalidrawApi) {
-                    const elements = excalidrawApi.getSceneElements();
+                    const els = excalidrawApi.getSceneElements();
                     const appState = excalidrawApi.getAppState();
                     const files = excalidrawApi.getFiles();
-                    await shareToExcalidraw({ elements, appState, files }, app);
+                    await shareToExcalidraw({ elements: els, appState, files }, app);
                   }
                 }}
               />
+              {displayMode !== "fullscreen" && (
+                <button
+                  className="app-button"
+                  onClick={toggleEdit}
+                  title="Return to diagram preview"
+                >
+                  <span>Done</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -979,15 +1262,15 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
           onClick={undefined}
           style={undefined}
         >
-          <DiagramView toolInput={toolInput} isFinal={inputIsFinal} displayMode={displayMode} onElements={(els) => { elementsRef.current = els; setElements(els); }} editedElements={userEdits ?? undefined} onViewport={(vp) => { svgViewportRef.current = vp; }} loadCheckpoint={async (id) => {
-            if (!appRef.current) return null;
-            try {
-              const result = await appRef.current.callServerTool({ name: "read_checkpoint", arguments: { id } });
-              const text = (result.content[0] as any)?.text;
-              if (!text) return null;
-              return JSON.parse(text);
-            } catch { return null; }
-          }} />
+          <DiagramView
+            toolInput={toolInput}
+            isFinal={inputIsFinal}
+            displayMode={displayMode}
+            onElements={handleDiagramElements}
+            editedElements={userEdits ?? undefined}
+            onViewport={handleDiagramViewport}
+            loadCheckpoint={handleLoadCheckpoint}
+          />
         </div>
       )}
     </main>
@@ -995,12 +1278,59 @@ export function ExcalidrawAppCore({ app }: { app: App }) {
 }
 
 export function ExcalidrawApp() {
+  const bufferedRef = useRef<BufferedMcpEvents>({
+    toolInput: null,
+    inputIsFinal: false,
+    toolResult: null,
+    hostContext: null,
+    listeners: new Set(),
+  });
+
   const { app, error } = useApp({
     appInfo: { name: "Excalidraw", version: "1.0.0" },
     capabilities: {},
+    onAppCreated: (createdApp) => {
+      const notify = () => {
+        bufferedRef.current.listeners.forEach((fn) => fn());
+      };
+
+      createdApp.onhostcontextchanged = (ctx: any) => {
+        applyThemeAndStyles(ctx);
+        bufferedRef.current.hostContext = {
+          ...(bufferedRef.current.hostContext ?? {}),
+          ...ctx,
+        };
+        notify();
+      };
+
+      createdApp.ontoolinputpartial = async (input) => {
+        bufferedRef.current.toolInput = (input as any)?.arguments || input;
+        bufferedRef.current.inputIsFinal = false;
+        notify();
+      };
+
+      createdApp.ontoolinput = async (input) => {
+        bufferedRef.current.toolInput = (input as any)?.arguments || input;
+        bufferedRef.current.inputIsFinal = true;
+        notify();
+      };
+
+      createdApp.ontoolresult = (result: any) => {
+        bufferedRef.current.toolResult = result;
+        notify();
+      };
+
+      createdApp.onteardown = async () => ({});
+      createdApp.onerror = (err) => console.error("[Excalidraw] Error:", err);
+    },
   });
+
+  useEffect(() => {
+    if (!app) return;
+    applyThemeAndStyles(app.getHostContext());
+  }, [app]);
 
   if (error) return <div className="error">ERROR: {error.message}</div>;
   if (!app) return <div className="loading">Connecting...</div>;
-  return <ExcalidrawAppCore app={app} />;
+  return <ExcalidrawAppCore app={app} bufferedEvents={bufferedRef.current} />;
 }

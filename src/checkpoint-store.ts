@@ -21,18 +21,27 @@ function validateCheckpointId(id: string): void {
   }
 }
 
+export interface CheckpointData {
+  elements: any[];
+  updatedByUser?: boolean;
+}
+
 export interface CheckpointStore {
-  save(id: string, data: { elements: any[] }): Promise<void>;
-  load(id: string): Promise<{ elements: any[] } | null>;
+  save(id: string, data: CheckpointData): Promise<void>;
+  load(id: string): Promise<CheckpointData | null>;
+  getLatest?(): Promise<{ id: string; data: CheckpointData } | null>;
 }
 
 export class FileCheckpointStore implements CheckpointStore {
   private dir: string;
-  constructor() {
-    this.dir = path.join(os.tmpdir(), "excalidraw-mcp-checkpoints");
+  constructor(dataDir?: string) {
+    const baseDir = dataDir ?? process.env.EXCALIDRAW_DATA_DIR;
+    this.dir = baseDir
+      ? path.join(baseDir, "checkpoints")
+      : path.join(os.tmpdir(), "excalidraw-mcp-checkpoints");
     fs.mkdirSync(this.dir, { recursive: true });
   }
-  async save(id: string, data: { elements: any[] }): Promise<void> {
+  async save(id: string, data: CheckpointData): Promise<void> {
     validateCheckpointId(id);
     const serialized = JSON.stringify(data);
     if (serialized.length > MAX_CHECKPOINT_BYTES) {
@@ -46,7 +55,7 @@ export class FileCheckpointStore implements CheckpointStore {
     await fs.promises.writeFile(filePath, serialized);
     await this.pruneOldCheckpoints();
   }
-  async load(id: string): Promise<{ elements: any[] } | null> {
+  async load(id: string): Promise<CheckpointData | null> {
     validateCheckpointId(id);
     const filePath = path.join(this.dir, `${id}.json`);
     if (!path.resolve(filePath).startsWith(path.resolve(this.dir) + path.sep)) {
@@ -56,6 +65,29 @@ export class FileCheckpointStore implements CheckpointStore {
       const raw = await fs.promises.readFile(filePath, "utf-8");
       return JSON.parse(raw);
     } catch { return null; }
+  }
+  async getLatest(): Promise<{ id: string; data: CheckpointData } | null> {
+    try {
+      const entries = await fs.promises.readdir(this.dir);
+      const jsonFiles = entries.filter(f => f.endsWith(".json"));
+      if (jsonFiles.length === 0) return null;
+
+      const stats = await Promise.all(
+        jsonFiles.map(async f => ({
+          name: f,
+          mtime: (await fs.promises.stat(path.join(this.dir, f))).mtimeMs,
+        }))
+      );
+      stats.sort((a, b) => b.mtime - a.mtime);
+      for (const entry of stats) {
+        const id = entry.name.slice(0, -5);
+        const data = await this.load(id);
+        if (data) return { id, data };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
   /** Remove oldest checkpoints when count exceeds the limit. */
   private async pruneOldCheckpoints(): Promise<void> {
@@ -83,12 +115,13 @@ export class FileCheckpointStore implements CheckpointStore {
 
 const memoryStore = new Map<string, string>();
 export class MemoryCheckpointStore implements CheckpointStore {
-  async save(id: string, data: { elements: any[] }): Promise<void> {
+  async save(id: string, data: CheckpointData): Promise<void> {
     validateCheckpointId(id);
     const serialized = JSON.stringify(data);
     if (serialized.length > MAX_CHECKPOINT_BYTES) {
       throw new Error(`Checkpoint data exceeds ${MAX_CHECKPOINT_BYTES} byte limit`);
     }
+    memoryStore.delete(id);
     memoryStore.set(id, serialized);
     // Evict oldest entries if over limit
     if (memoryStore.size > MAX_FILE_CHECKPOINTS) {
@@ -96,11 +129,17 @@ export class MemoryCheckpointStore implements CheckpointStore {
       if (oldest !== undefined) memoryStore.delete(oldest);
     }
   }
-  async load(id: string): Promise<{ elements: any[] } | null> {
+  async load(id: string): Promise<CheckpointData | null> {
     validateCheckpointId(id);
     const raw = memoryStore.get(id);
     if (!raw) return null;
     try { return JSON.parse(raw); } catch { return null; }
+  }
+  async getLatest(): Promise<{ id: string; data: CheckpointData } | null> {
+    const entries = Array.from(memoryStore.entries());
+    const last = entries[entries.length - 1];
+    if (!last) return null;
+    try { return { id: last[0], data: JSON.parse(last[1]) }; } catch { return null; }
   }
 }
 
@@ -117,7 +156,7 @@ export class RedisCheckpointStore implements CheckpointStore {
     }
     return this.redis;
   }
-  async save(id: string, data: { elements: any[] }): Promise<void> {
+  async save(id: string, data: CheckpointData): Promise<void> {
     validateCheckpointId(id);
     const serialized = JSON.stringify(data);
     if (serialized.length > MAX_CHECKPOINT_BYTES) {
@@ -125,13 +164,21 @@ export class RedisCheckpointStore implements CheckpointStore {
     }
     const redis = await this.getRedis();
     await redis.set(`cp:${id}`, serialized, { ex: REDIS_TTL_SECONDS });
+    await redis.set("cp:__latest__", id, { ex: REDIS_TTL_SECONDS });
   }
-  async load(id: string): Promise<{ elements: any[] } | null> {
+  async load(id: string): Promise<CheckpointData | null> {
     validateCheckpointId(id);
     const redis = await this.getRedis();
     const raw = await redis.get(`cp:${id}`);
     if (!raw) return null;
     try { return typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return null; }
+  }
+  async getLatest(): Promise<{ id: string; data: CheckpointData } | null> {
+    const redis = await this.getRedis();
+    const latestId = await redis.get("cp:__latest__");
+    if (!latestId || typeof latestId !== "string") return null;
+    const data = await this.load(latestId);
+    return data ? { id: latestId, data } : null;
   }
 }
 

@@ -288,7 +288,7 @@ Every create_view call returns a \`checkpointId\` in its response. To continue f
 
 \`[{"type":"restoreCheckpoint","id":"<checkpointId>"}, ...additional new elements...]\`
 
-The saved state (including any user edits made in fullscreen) is loaded from the client, and your new elements are appended on top. This saves tokens — you don't need to re-send the entire diagram.
+The saved state (including any manual user edits) is stored on the server, and your new elements are appended on top. This saves tokens — you don't need to re-send the entire diagram.
 
 ## Deleting Elements
 
@@ -416,24 +416,52 @@ export function registerTools(server: McpServer, distDir: string, store: Checkpo
   );
 
   // ============================================================
-  // Tool 2: create_view (Excalidraw SVG)
+  // Tool 2: create_view (Excalidraw SVG + Antigravity side pane)
   // ============================================================
   registerAppTool(server,
     "create_view",
     {
-      title: "Draw Diagram",
+      title: "Excalidraw",
       description: `Renders a hand-drawn diagram using Excalidraw elements.
 Elements stream in one by one with draw-on animations.
-Call read_me first to learn the element format.`,
+Call read_me first to learn the element format. Omit elements to open the latest diagram or a blank canvas.`,
       inputSchema: z.object({
-        elements: z.string().describe(
+        elements: z.string().optional().describe(
           "JSON array string of Excalidraw elements. Must be valid JSON — no comments, no trailing commas. Keep compact. Call read_me first for format reference."
         ),
       }),
       annotations: { readOnlyHint: true },
-      _meta: { ui: { resourceUri } },
+      _meta: {
+        ui: { resourceUri },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "Excalidraw" },
+          ],
+        },
+      },
     },
     async ({ elements }): Promise<CallToolResult> => {
+      if (!elements || !elements.trim()) {
+        const latest = await store.getLatest?.();
+        const targetId = latest?.id ?? crypto.randomUUID().replace(/-/g, "").slice(0, 18);
+        const data = latest?.data ?? { elements: [] };
+        if (!latest) {
+          await store.save(targetId, data);
+        }
+        const count = data.elements?.length ?? 0;
+        return {
+          content: [{
+            type: "text",
+            text: count > 0
+              ? `Opened Excalidraw canvas with checkpoint "${targetId}" (${count} elements).`
+              : `Opened blank Excalidraw canvas with checkpoint "${targetId}".`,
+          }],
+          structuredContent: {
+            checkpointId: targetId,
+            openEditor: true,
+          },
+        };
+      }
       if (elements.length > MAX_INPUT_BYTES) {
         return {
           content: [{ type: "text", text: `Elements input exceeds ${MAX_INPUT_BYTES} byte limit. Reduce the number of elements or use checkpoints to build incrementally.` }],
@@ -498,12 +526,67 @@ Call read_me first to learn the element format.`,
         content: [{ type: "text", text: `Diagram displayed! Checkpoint id: "${checkpointId}".
 If user asks to create a new diagram - simply create a new one from scratch.
 However, if the user wants to edit something on this diagram "${checkpointId}", take these steps:
-1) read widget context (using read_widget_context tool) to check if user made any manual edits first
-2) decide whether you want to make new diagram from scratch OR - use this one as starting checkpoint:
+1) call read_checkpoint with id "${checkpointId}" to check the current diagram state (including any manual user edits)
+2) decide whether you want to make new diagram from scratch OR use this one as starting checkpoint:
   simply start from the first element [{"type":"restoreCheckpoint","id":"${checkpointId}"}, ...your new elements...]
-  this will use same diagram state as the user currently sees, including any manual edits they made in fullscreen, allowing you to add elements on top.
+  this will use the same diagram state as the user currently sees, including any manual edits they made, allowing you to add elements on top.
   To remove elements, use: {"type":"delete","ids":"<id1>,<id2>"}${ratioHint}` }],
         structuredContent: { checkpointId },
+      };
+    },
+  );
+
+  // ============================================================
+  // Tool 2b: open_canvas (open specific checkpoint or blank canvas)
+  // ============================================================
+  registerAppTool(server,
+    "open_canvas",
+    {
+      title: "Excalidraw",
+      description: "Open an interactive Excalidraw canvas. Optionally pass a checkpointId to open a specific diagram; omit to open the latest diagram or a blank canvas.",
+      inputSchema: z.object({
+        checkpointId: z.string().optional().describe("Optional checkpoint ID to open. Omit to open the latest diagram or a blank canvas."),
+      }),
+      annotations: { readOnlyHint: true },
+      _meta: {
+        ui: { resourceUri },
+      },
+    },
+    async ({ checkpointId }): Promise<CallToolResult> => {
+      let targetId = checkpointId;
+      let data: { elements: any[] } | null = null;
+      if (targetId) {
+        data = await store.load(targetId);
+        if (!data) {
+          return {
+            content: [{ type: "text", text: `Checkpoint "${targetId}" not found.` }],
+            isError: true,
+          };
+        }
+      } else {
+        const latest = await store.getLatest?.();
+        if (latest) {
+          targetId = latest.id;
+          data = latest.data;
+        } else {
+          targetId = crypto.randomUUID().replace(/-/g, "").slice(0, 18);
+          data = { elements: [] };
+          await store.save(targetId, data);
+        }
+      }
+
+      const count = data.elements?.length ?? 0;
+      return {
+        content: [{
+          type: "text",
+          text: count > 0
+            ? `Opened Excalidraw canvas with checkpoint "${targetId}" (${count} elements).`
+            : `Opened blank Excalidraw canvas with checkpoint "${targetId}".`,
+        }],
+        structuredContent: {
+          checkpointId: targetId,
+          openEditor: true,
+        },
       };
     },
   );
@@ -627,14 +710,15 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
   );
 
   // ============================================================
-  // Tool 5: read_checkpoint (private — widget only)
+  // Tool 5: read_checkpoint (model & app — read saved diagram state)
   // ============================================================
   registerAppTool(server,
     "read_checkpoint",
     {
-      description: "Read checkpoint state for restore.",
-      inputSchema: { id: z.string() },
-      _meta: { ui: { visibility: ["app"] } },
+      description: "Read saved checkpoint state (elements JSON) by checkpoint ID, including any manual user edits made in the canvas.",
+      inputSchema: { id: z.string().describe("Checkpoint ID returned by create_view or open_canvas") },
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { visibility: ["model", "app"] } },
     },
     async ({ id }): Promise<CallToolResult> => {
       try {
@@ -647,17 +731,7 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
     },
   );
 
-  // CSP: allow Excalidraw to load fonts from esm.sh
-  const cspMeta = {
-    ui: {
-      csp: {
-        resourceDomains: ["https://esm.sh"],
-        connectDomains: ["https://esm.sh"],
-      },
-    },
-  };
-
-  // Register the single shared resource for all UI tools
+  // Register the single shared resource for all UI tools (self-contained, no external CDN CSP needed)
   registerAppResource(server,
     resourceUri,
     resourceUri,
@@ -671,7 +745,6 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
           text: html,
           _meta: {
             ui: {
-              ...cspMeta.ui,
               prefersBorder: true,
               permissions: { clipboardWrite: {} },
             },
