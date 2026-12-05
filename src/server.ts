@@ -394,6 +394,26 @@ Use the Primary Colors from above — they're bright enough on dark backgrounds.
 - cameraUpdate is MAGICAL and users love it! please use it a lot to guide the user's attention as you draw. It makes a huge difference in readability and engagement.
 `;
 
+/** Derives a short kebab-case title from explicit title, diagram text, or checkpoint ID. */
+function deriveDiagramTitle(title: string | undefined, elements: any[], checkpointId: string): string {
+  const candidate = title?.trim() || (() => {
+    for (const el of elements) {
+      if (el?.type === "text" && typeof el.text === "string" && el.text.trim()) return el.text.trim();
+      if (typeof el?.label?.text === "string" && el.label.text.trim()) return el.label.text.trim();
+    }
+    return "";
+  })();
+
+  const slug = candidate
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 36)
+    .replace(/-+$/, "");
+
+  return slug || `diagram-${checkpointId.slice(0, 6)}`;
+}
+
 /**
  * Registers all Excalidraw tools and resources on the given McpServer.
  * Shared between local (main.ts) and Vercel (api/mcp.ts) entry points.
@@ -416,18 +436,20 @@ export function registerTools(server: McpServer, distDir: string, store: Checkpo
   );
 
   // ============================================================
-  // Tool 2: create_view (Excalidraw SVG + Antigravity side pane)
+  // Tool 2: create_view (Side pane workspace with draw-on animation)
   // ============================================================
   registerAppTool(server,
     "create_view",
     {
       title: "Excalidraw",
-      description: `Renders a hand-drawn diagram using Excalidraw elements.
-Elements stream in one by one with draw-on animations.
-Call read_me first to learn the element format. Omit elements to open the latest diagram or a blank canvas.`,
+      description: `Renders a hand-drawn diagram with draw-on animations in the Excalidraw side pane.
+Call read_me first to learn the element format. Provide a short kebab-case title (e.g. "git-feature-flow"). Omit elements to open the latest diagram or a blank canvas.`,
       inputSchema: z.object({
         elements: z.string().optional().describe(
           "JSON array string of Excalidraw elements. Must be valid JSON — no comments, no trailing commas. Keep compact. Call read_me first for format reference."
+        ),
+        title: z.string().optional().describe(
+          "Short kebab-case name for this diagram (e.g. 'git-feature-flow', 'tls-handshake')."
         ),
       }),
       annotations: { readOnlyHint: true },
@@ -440,24 +462,21 @@ Call read_me first to learn the element format. Omit elements to open the latest
         },
       },
     },
-    async ({ elements }): Promise<CallToolResult> => {
+    async ({ elements, title }): Promise<CallToolResult> => {
       if (!elements || !elements.trim()) {
-        const latest = await store.getLatest?.();
-        const targetId = latest?.id ?? crypto.randomUUID().replace(/-/g, "").slice(0, 18);
-        const data = latest?.data ?? { elements: [] };
-        if (!latest) {
-          await store.save(targetId, data);
-        }
-        const count = data.elements?.length ?? 0;
+        const targetId = crypto.randomUUID().replace(/-/g, "").slice(0, 18);
+        const diagramTitle = deriveDiagramTitle(title, [], targetId).replace(/^diagram-/, "sketch-");
+        const data = { elements: [], title: diagramTitle };
+        await store.save(targetId, data);
         return {
           content: [{
             type: "text",
-            text: count > 0
-              ? `Opened Excalidraw canvas with checkpoint "${targetId}" (${count} elements).`
-              : `Opened blank Excalidraw canvas with checkpoint "${targetId}".`,
+            text: `Opened blank canvas "${diagramTitle}" (checkpoint: "${targetId}") in the Excalidraw side pane.`,
           }],
           structuredContent: {
             checkpointId: targetId,
+            title: diagramTitle,
+            surface: "workspace",
             openEditor: true,
           },
         };
@@ -521,9 +540,11 @@ Call read_me first to learn the element format. Omit elements to open the latest
         : "";
 
       const checkpointId = crypto.randomUUID().replace(/-/g, "").slice(0, 18);
-      await store.save(checkpointId, { elements: resolvedElements });
+      const baseTitle = !title && restoreEl?.id ? (await store.load(restoreEl.id))?.title : undefined;
+      const diagramTitle = deriveDiagramTitle(title ?? baseTitle, resolvedElements, checkpointId);
+      await store.save(checkpointId, { elements: resolvedElements, title: diagramTitle });
       return {
-        content: [{ type: "text", text: `Diagram displayed! Checkpoint id: "${checkpointId}".
+        content: [{ type: "text", text: `Diagram "${diagramTitle}" displayed! Checkpoint id: "${checkpointId}".
 If user asks to create a new diagram - simply create a new one from scratch.
 However, if the user wants to edit something on this diagram "${checkpointId}", take these steps:
 1) call read_checkpoint with id "${checkpointId}" to check the current diagram state (including any manual user edits)
@@ -531,30 +552,31 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
   simply start from the first element [{"type":"restoreCheckpoint","id":"${checkpointId}"}, ...your new elements...]
   this will use the same diagram state as the user currently sees, including any manual edits they made, allowing you to add elements on top.
   To remove elements, use: {"type":"delete","ids":"<id1>,<id2>"}${ratioHint}` }],
-        structuredContent: { checkpointId },
+        structuredContent: { checkpointId, title: diagramTitle, surface: "workspace" },
       };
     },
   );
 
   // ============================================================
-  // Tool 2b: open_canvas (open specific checkpoint or blank canvas)
+  // Tool 2b: open_canvas (Open specific checkpoint or blank canvas)
   // ============================================================
   registerAppTool(server,
     "open_canvas",
     {
       title: "Excalidraw",
-      description: "Open an interactive Excalidraw canvas. Optionally pass a checkpointId to open a specific diagram; omit to open the latest diagram or a blank canvas.",
+      description: "Open an interactive Excalidraw workspace in the side pane with diagram tabs. Optionally pass a checkpointId to focus a specific diagram; omit to open the latest diagram or a blank canvas.",
       inputSchema: z.object({
         checkpointId: z.string().optional().describe("Optional checkpoint ID to open. Omit to open the latest diagram or a blank canvas."),
+        title: z.string().optional().describe("Optional kebab-case title if creating a new blank diagram."),
       }),
       annotations: { readOnlyHint: true },
       _meta: {
         ui: { resourceUri },
       },
     },
-    async ({ checkpointId }): Promise<CallToolResult> => {
+    async ({ checkpointId, title }): Promise<CallToolResult> => {
       let targetId = checkpointId;
-      let data: { elements: any[] } | null = null;
+      let data: { elements: any[]; title?: string } | null = null;
       if (targetId) {
         data = await store.load(targetId);
         if (!data) {
@@ -570,22 +592,25 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
           data = latest.data;
         } else {
           targetId = crypto.randomUUID().replace(/-/g, "").slice(0, 18);
-          data = { elements: [] };
+          data = { elements: [], title: deriveDiagramTitle(title, [], targetId) };
           await store.save(targetId, data);
         }
       }
 
+      const diagramTitle = data.title || deriveDiagramTitle(title, data.elements ?? [], targetId);
       const count = data.elements?.length ?? 0;
       return {
         content: [{
           type: "text",
           text: count > 0
-            ? `Opened Excalidraw canvas with checkpoint "${targetId}" (${count} elements).`
-            : `Opened blank Excalidraw canvas with checkpoint "${targetId}".`,
+            ? `Opened "${diagramTitle}" (checkpoint: "${targetId}", ${count} elements) in the Excalidraw side pane.`
+            : `Opened blank canvas "${diagramTitle}" (checkpoint: "${targetId}") in the Excalidraw side pane.`,
         }],
         structuredContent: {
           checkpointId: targetId,
-          openEditor: true,
+          title: diagramTitle,
+          surface: "workspace",
+          openEditor: count === 0,
         },
       };
     },
@@ -701,7 +726,12 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
         };
       }
       try {
-        await store.save(id, JSON.parse(data));
+        const parsed = JSON.parse(data);
+        if (!parsed.title) {
+          const existing = await store.load(id);
+          if (existing?.title) parsed.title = existing.title;
+        }
+        await store.save(id, parsed);
         return { content: [{ type: "text", text: "ok" }] };
       } catch (err) {
         return { content: [{ type: "text", text: `save failed: ${(err as Error).message}` }], isError: true };
@@ -727,6 +757,47 @@ However, if the user wants to edit something on this diagram "${checkpointId}", 
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
       } catch (err) {
         return { content: [{ type: "text", text: `read failed: ${(err as Error).message}` }], isError: true };
+      }
+    },
+  );
+
+  // ============================================================
+  // Tool 6: list_checkpoints (model & app — list saved diagrams for tab switcher)
+  // ============================================================
+  registerAppTool(server,
+    "list_checkpoints",
+    {
+      description: "List saved Excalidraw diagram checkpoints (id, title, updatedAt, elementCount) sorted newest first.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (): Promise<CallToolResult> => {
+      try {
+        const items = (await store.list?.()) ?? [];
+        return { content: [{ type: "text", text: JSON.stringify(items) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `list failed: ${(err as Error).message}` }], isError: true };
+      }
+    },
+  );
+
+  // ============================================================
+  // Tool 7: delete_checkpoint (app — close/remove a diagram tab)
+  // ============================================================
+  registerAppTool(server,
+    "delete_checkpoint",
+    {
+      description: "Delete a saved diagram checkpoint by ID.",
+      inputSchema: { id: z.string().describe("Checkpoint ID to delete") },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ id }): Promise<CallToolResult> => {
+      try {
+        const deleted = await store.delete?.(id);
+        return { content: [{ type: "text", text: deleted ? "ok" : "not_found" }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `delete failed: ${(err as Error).message}` }], isError: true };
       }
     },
   );

@@ -107,6 +107,293 @@ body {
   background: var(--bg-color, #ffffff);
 }
 
+.main.workspace {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+}
+
+.workspace-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-body .excalidraw-container {
+  flex: 1;
+}
+
+/* Workspace diagram tab bar */
+.workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  background: var(--color-background-secondary, #f4f4f5);
+  border-bottom: 1px solid var(--border-color, #e5e5e5);
+  overflow-x: auto;
+  flex-shrink: 0;
+  scrollbar-width: none;
+}
+
+.workspace-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.workspace-tab-wrap {
+  display: inline-flex;
+  align-items: center;
+  max-width: 200px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.workspace-tab-wrap:hover {
+  background: var(--color-background-tertiary, rgba(128, 128, 128, 0.12));
+}
+
+.workspace-tab-wrap.active {
+  background: var(--color-background-primary, #ffffff);
+  border-color: var(--border-color, #e5e5e5);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 4px 4px 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #666666);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.workspace-tab-wrap:hover .workspace-tab,
+.workspace-tab-wrap.active .workspace-tab {
+  color: var(--text-color, #1a1a1a);
+}
+
+.workspace-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workspace-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-right: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted, #666666);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.workspace-tab-wrap:hover .workspace-tab-close,
+.workspace-tab-wrap.active .workspace-tab-close {
+  opacity: 0.8;
+}
+
+.workspace-tab-close:hover {
+  opacity: 1 !important;
+  background: var(--color-background-tertiary, rgba(128, 128, 128, 0.18));
+  color: var(--text-color, #1a1a1a);
+}
+
+.workspace-tab-new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted, #666666);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.workspace-tab-new:hover {
+  background: var(--color-background-tertiary, rgba(128, 128, 128, 0.12));
+  color: var(--text-color, #1a1a1a);
+}
+
+.workspace-tabs-spacer {
+  flex: 1;
+}
+
+.workspace-history-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.workspace-history-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted, #666666);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.workspace-history-btn:hover {
+  background: var(--color-background-tertiary, rgba(128, 128, 128, 0.12));
+  color: var(--text-color, #1a1a1a);
+}
+
+.workspace-history-menu {
+  position: fixed;
+  top: 38px;
+  right: 8px;
+  width: 240px;
+  max-height: 280px;
+  overflow-y: auto;
+  z-index: 500;
+  background: var(--color-background-primary, #ffffff);
+  border: 1px solid var(--border-color, #e5e5e5);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  padding: 4px;
+}
+
+.workspace-history-header {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted, #666666);
+  border-bottom: 1px solid var(--border-color, #e5e5e5);
+  margin-bottom: 4px;
+}
+
+.workspace-history-empty {
+  padding: 12px 8px;
+  font-size: 12px;
+  color: var(--text-muted, #666666);
+  text-align: center;
+}
+
+.workspace-history-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+}
+
+.workspace-history-item:hover {
+  background: var(--color-background-tertiary, rgba(128, 128, 128, 0.12));
+}
+
+.workspace-history-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-color, #1a1a1a);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-history-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted, #666666);
+  font-size: 13px;
+  cursor: pointer;
+  opacity: 0.6;
+}
+
+.workspace-history-del:hover {
+  opacity: 1;
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.1);
+}
+
+/* Inline preview title pill (top-left on hover) */
+.preview-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 100;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: rgba(0, 0, 0, 0.9);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+
+.main:hover .preview-badge {
+  opacity: 1;
+}
+
+.preview-clickable {
+  cursor: pointer;
+}
+
+.workspace-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 2rem;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
 .main.fullscreen .excalidraw-container,
 .main.editing .excalidraw-container {
   height: 100%;
@@ -114,7 +401,8 @@ body {
 
 /* Hide library button in embedded editor */
 .main.fullscreen .default-sidebar-trigger,
-.main.editing .default-sidebar-trigger {
+.main.editing .default-sidebar-trigger,
+.main.workspace .default-sidebar-trigger {
   display: none !important;
 }
 

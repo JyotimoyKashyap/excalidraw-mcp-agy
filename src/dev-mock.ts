@@ -63,8 +63,22 @@ export function createMockApp(): MockAppControls {
       if (name === "read_checkpoint") {
         return { content: [{ type: "text", text: "null" }], isError: false };
       }
+      if (name === "list_checkpoints") {
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify([
+              { id: "dev-checkpoint", title: "sample-architecture", updatedAt: Date.now(), elementCount: 5 },
+            ]),
+          }],
+          isError: false,
+        };
+      }
       if (name === "save_checkpoint") {
         return { content: [], isError: false };
+      }
+      if (name === "delete_checkpoint") {
+        return { content: [{ type: "text", text: "ok" }], isError: false };
       }
       if (name === "export_to_excalidraw") {
         // Return a mock URL

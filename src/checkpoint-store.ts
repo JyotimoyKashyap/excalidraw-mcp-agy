@@ -23,13 +23,24 @@ function validateCheckpointId(id: string): void {
 
 export interface CheckpointData {
   elements: any[];
+  title?: string;
   updatedByUser?: boolean;
+  updatedAt?: number;
+}
+
+export interface CheckpointSummary {
+  id: string;
+  title: string;
+  updatedAt: number;
+  elementCount: number;
 }
 
 export interface CheckpointStore {
   save(id: string, data: CheckpointData): Promise<void>;
   load(id: string): Promise<CheckpointData | null>;
+  delete?(id: string): Promise<boolean>;
   getLatest?(): Promise<{ id: string; data: CheckpointData } | null>;
+  list?(): Promise<CheckpointSummary[]>;
 }
 
 export class FileCheckpointStore implements CheckpointStore {
@@ -43,7 +54,11 @@ export class FileCheckpointStore implements CheckpointStore {
   }
   async save(id: string, data: CheckpointData): Promise<void> {
     validateCheckpointId(id);
-    const serialized = JSON.stringify(data);
+    const payload: CheckpointData = {
+      ...data,
+      updatedAt: data.updatedAt ?? Date.now(),
+    };
+    const serialized = JSON.stringify(payload);
     if (serialized.length > MAX_CHECKPOINT_BYTES) {
       throw new Error(`Checkpoint data exceeds ${MAX_CHECKPOINT_BYTES} byte limit`);
     }
@@ -66,6 +81,19 @@ export class FileCheckpointStore implements CheckpointStore {
       return JSON.parse(raw);
     } catch { return null; }
   }
+  async delete(id: string): Promise<boolean> {
+    validateCheckpointId(id);
+    const filePath = path.join(this.dir, `${id}.json`);
+    if (!path.resolve(filePath).startsWith(path.resolve(this.dir) + path.sep)) {
+      throw new Error("Invalid checkpoint path");
+    }
+    try {
+      await fs.promises.unlink(filePath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   async getLatest(): Promise<{ id: string; data: CheckpointData } | null> {
     try {
       const entries = await fs.promises.readdir(this.dir);
@@ -87,6 +115,38 @@ export class FileCheckpointStore implements CheckpointStore {
       return null;
     } catch {
       return null;
+    }
+  }
+  async list(): Promise<CheckpointSummary[]> {
+    try {
+      const entries = await fs.promises.readdir(this.dir);
+      const jsonFiles = entries.filter(f => f.endsWith(".json"));
+      const items = await Promise.all(
+        jsonFiles.map(async (f) => {
+          const id = f.slice(0, -5);
+          const filePath = path.join(this.dir, f);
+          try {
+            const [raw, st] = await Promise.all([
+              fs.promises.readFile(filePath, "utf-8"),
+              fs.promises.stat(filePath),
+            ]);
+            const parsed = JSON.parse(raw) as CheckpointData;
+            return {
+              id,
+              title: parsed.title || `diagram-${id.slice(0, 6)}`,
+              updatedAt: parsed.updatedAt ?? st.mtimeMs,
+              elementCount: Array.isArray(parsed.elements) ? parsed.elements.length : 0,
+            } satisfies CheckpointSummary;
+          } catch {
+            return null;
+          }
+        })
+      );
+      return items
+        .filter((item): item is CheckpointSummary => item !== null)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+    } catch {
+      return [];
     }
   }
   /** Remove oldest checkpoints when count exceeds the limit. */
@@ -117,7 +177,11 @@ const memoryStore = new Map<string, string>();
 export class MemoryCheckpointStore implements CheckpointStore {
   async save(id: string, data: CheckpointData): Promise<void> {
     validateCheckpointId(id);
-    const serialized = JSON.stringify(data);
+    const payload: CheckpointData = {
+      ...data,
+      updatedAt: data.updatedAt ?? Date.now(),
+    };
+    const serialized = JSON.stringify(payload);
     if (serialized.length > MAX_CHECKPOINT_BYTES) {
       throw new Error(`Checkpoint data exceeds ${MAX_CHECKPOINT_BYTES} byte limit`);
     }
@@ -135,11 +199,30 @@ export class MemoryCheckpointStore implements CheckpointStore {
     if (!raw) return null;
     try { return JSON.parse(raw); } catch { return null; }
   }
+  async delete(id: string): Promise<boolean> {
+    validateCheckpointId(id);
+    return memoryStore.delete(id);
+  }
   async getLatest(): Promise<{ id: string; data: CheckpointData } | null> {
     const entries = Array.from(memoryStore.entries());
     const last = entries[entries.length - 1];
     if (!last) return null;
     try { return { id: last[0], data: JSON.parse(last[1]) }; } catch { return null; }
+  }
+  async list(): Promise<CheckpointSummary[]> {
+    const summaries: CheckpointSummary[] = [];
+    for (const [id, raw] of Array.from(memoryStore.entries()).reverse()) {
+      try {
+        const parsed = JSON.parse(raw) as CheckpointData;
+        summaries.push({
+          id,
+          title: parsed.title || `diagram-${id.slice(0, 6)}`,
+          updatedAt: parsed.updatedAt ?? 0,
+          elementCount: Array.isArray(parsed.elements) ? parsed.elements.length : 0,
+        });
+      } catch {}
+    }
+    return summaries;
   }
 }
 
@@ -172,6 +255,12 @@ export class RedisCheckpointStore implements CheckpointStore {
     const raw = await redis.get(`cp:${id}`);
     if (!raw) return null;
     try { return typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return null; }
+  }
+  async delete(id: string): Promise<boolean> {
+    validateCheckpointId(id);
+    const redis = await this.getRedis();
+    const count = await redis.del(`cp:${id}`);
+    return count > 0;
   }
   async getLatest(): Promise<{ id: string; data: CheckpointData } | null> {
     const redis = await this.getRedis();

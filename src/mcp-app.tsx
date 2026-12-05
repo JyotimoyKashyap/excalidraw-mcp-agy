@@ -241,7 +241,22 @@ function sceneToSvgViewBox(
   };
 }
 
-function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElements, onViewport, loadCheckpoint }: { toolInput: any; isFinal: boolean; displayMode: string; onElements?: (els: any[]) => void; editedElements?: any[]; onViewport?: (vp: ViewportRect) => void; loadCheckpoint?: (id: string) => Promise<{ elements: any[] } | null> }) {
+interface CheckpointSummary {
+  id: string;
+  title: string;
+  updatedAt: number;
+  elementCount: number;
+}
+
+const ExcalidrawMiniIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 19l7-7 3 3-7 7-3-3z" />
+    <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+    <path d="M2 2l7.586 7.586" />
+  </svg>
+);
+
+function DiagramView({ toolInput, isFinal, displayMode, resetKey, onElements, editedElements, onViewport, loadCheckpoint }: { toolInput: any; isFinal: boolean; displayMode: string; resetKey?: string | null; onElements?: (els: any[]) => void; editedElements?: any[]; onViewport?: (vp: ViewportRect) => void; loadCheckpoint?: (id: string) => Promise<{ elements: any[] } | null> }) {
   const svgRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<any[]>([]);
   const restoredRef = useRef<{ id: string; elements: any[] } | null>(null);
@@ -603,9 +618,20 @@ function DiagramView({ toolInput, isFinal, displayMode, onElements, editedElemen
     doStream();
   }, [toolInput, isFinal, editedElements, renderSvgPreview, onElements, loadCheckpoint]);
 
+  // Reset zoom/pan when switching to a different diagram checkpoint
+  useEffect(() => {
+    zoomRef.current = { scale: 1, panX: 0, panY: 0 };
+    baseViewBoxRef.current = null;
+  }, [resetKey]);
+
   // Render already-converted elements directly (skip convertToExcalidrawElements)
   useEffect(() => {
-    if (!editedElements || editedElements.length === 0 || !svgRef.current) return;
+    if (!editedElements || !svgRef.current) return;
+    if (editedElements.length === 0) {
+      const wrapper = svgRef.current.querySelector(".svg-wrapper");
+      if (wrapper) wrapper.innerHTML = "";
+      return;
+    }
     (async () => {
       try {
         await ensureFontsLoaded();
@@ -746,6 +772,12 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
   const [toolInput, setToolInput] = useState<any>(null);
   const [inputIsFinal, setInputIsFinal] = useState(false);
   const [hasToolResult, setHasToolResult] = useState(false);
+  const [surface, setSurface] = useState<"preview" | "workspace">("preview");
+  const [diagramTitle, setDiagramTitle] = useState<string | null>(null);
+  const [activeCheckpointId, setActiveCheckpointId] = useState<string | null>(null);
+  const [openTabs, setOpenTabs] = useState<CheckpointSummary[]>([]);
+  const [historyItems, setHistoryItems] = useState<CheckpointSummary[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [displayMode, setDisplayMode] = useState<"inline" | "fullscreen">("inline");
   const [isEditing, setIsEditing] = useState(false);
   const [elements, setElements] = useState<any[]>([]);
@@ -766,6 +798,177 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
   const lastToolInputFinalRef = useRef<boolean>(false);
   const lastToolResultRef = useRef<any>(null);
   const lastRawElementsRef = useRef<string | null>(null);
+
+  const refreshHistory = useCallback(async () => {
+    const currentApp = appRef.current;
+    if (!currentApp) return;
+    try {
+      const res = await currentApp.callServerTool({ name: "list_checkpoints", arguments: {} });
+      const text = (res.content?.[0] as any)?.text;
+      if (text) {
+        const list = JSON.parse(text) as CheckpointSummary[];
+        setHistoryItems(list);
+      }
+    } catch (err) {
+      fsLog(`list_checkpoints failed: ${err}`);
+    }
+  }, []);
+
+  const addOrUpdateTab = useCallback((tab: CheckpointSummary) => {
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tab.id);
+      if (idx === -1) return [...prev, tab];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...tab };
+      return next;
+    });
+  }, []);
+
+  const switchCheckpoint = useCallback(async (targetId: string) => {
+    const currentApp = appRef.current;
+    if (!currentApp || targetId === checkpointIdRef.current) return;
+
+    flushPendingEdits(currentApp);
+    try {
+      const res = await currentApp.callServerTool({
+        name: "read_checkpoint",
+        arguments: { id: targetId },
+      });
+      const text = (res.content?.[0] as any)?.text;
+      if (!text) return;
+      const saved = JSON.parse(text) as { elements?: any[]; title?: string; updatedAt?: number; updatedByUser?: boolean };
+      const savedEls = saved?.elements ?? [];
+      const prepared = saved?.updatedByUser ? savedEls : convertRawElements(savedEls);
+      const resolvedTitle = saved?.title || `diagram-${targetId.slice(0, 6)}`;
+
+      resetEditContext();
+      checkpointIdRef.current = targetId;
+      setCheckpointId(targetId);
+      setActiveCheckpointId(targetId);
+      setDiagramTitle(resolvedTitle);
+      addOrUpdateTab({
+        id: targetId,
+        title: resolvedTitle,
+        updatedAt: saved?.updatedAt ?? Date.now(),
+        elementCount: prepared.length,
+      });
+      captureInitialElements(prepared);
+      elementsRef.current = prepared;
+      setElements(prepared);
+      setUserEdits(prepared);
+
+      if (excalidrawApiRef.current) {
+        excalidrawApiRef.current.updateScene({
+          elements: prepared,
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+        if (prepared.length > 0) {
+          try { excalidrawApiRef.current.scrollToContent?.(prepared, { fitToViewport: true }); } catch {}
+        }
+      }
+      if (prepared.length === 0) {
+        setIsEditing(true);
+      }
+    } catch (err) {
+      fsLog(`switchCheckpoint failed: ${err}`);
+    }
+  }, [addOrUpdateTab]);
+
+  const createNewDiagram = useCallback(async () => {
+    const currentApp = appRef.current;
+    if (!currentApp) return;
+
+    flushPendingEdits(currentApp);
+    const id = crypto.randomUUID().replace(/-/g, "").slice(0, 18);
+    const title = `untitled-${openTabs.length + 1}`;
+    const now = Date.now();
+    try {
+      await currentApp.callServerTool({
+        name: "save_checkpoint",
+        arguments: {
+          id,
+          data: JSON.stringify({ elements: [], title, updatedByUser: true, updatedAt: now }),
+        },
+      });
+    } catch (err) {
+      fsLog(`createNewDiagram save_checkpoint failed: ${err}`);
+    }
+
+    resetEditContext();
+    checkpointIdRef.current = id;
+    setCheckpointId(id);
+    setActiveCheckpointId(id);
+    setDiagramTitle(title);
+    addOrUpdateTab({ id, title, updatedAt: now, elementCount: 0 });
+    captureInitialElements([]);
+    elementsRef.current = [];
+    setElements([]);
+    setUserEdits([]);
+    setIsEditing(true);
+    setHistoryOpen(false);
+
+    if (excalidrawApiRef.current) {
+      excalidrawApiRef.current.updateScene({
+        elements: [],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    }
+  }, [openTabs.length, addOrUpdateTab]);
+
+  const closeTab = useCallback(async (targetId: string) => {
+    const isClosingActive = targetId === checkpointIdRef.current;
+    if (isClosingActive) {
+      flushPendingEdits(app);
+    }
+
+    const remaining = openTabs.filter((c) => c.id !== targetId);
+    setOpenTabs(remaining);
+
+    if (!isClosingActive) return;
+
+    if (remaining.length > 0) {
+      await switchCheckpoint(remaining[remaining.length - 1].id);
+      return;
+    }
+
+    resetEditContext();
+    checkpointIdRef.current = null;
+    setCheckpointId("");
+    setActiveCheckpointId(null);
+    setDiagramTitle(null);
+    elementsRef.current = [];
+    setElements([]);
+    setUserEdits([]);
+    setToolInput(null);
+    setIsEditing(false);
+    if (excalidrawApiRef.current) {
+      excalidrawApiRef.current.updateScene({
+        elements: [],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    }
+  }, [app, openTabs, switchCheckpoint]);
+
+  const deleteFromHistory = useCallback(async (targetId: string) => {
+    const currentApp = appRef.current;
+    if (!currentApp) return;
+
+    if (targetId === checkpointIdRef.current) {
+      resetEditContext();
+    }
+    setHistoryItems((prev) => prev.filter((c) => c.id !== targetId));
+    try {
+      await currentApp.callServerTool({
+        name: "delete_checkpoint",
+        arguments: { id: targetId },
+      });
+    } catch (err) {
+      fsLog(`delete_checkpoint failed: ${err}`);
+    }
+    if (openTabs.some((t) => t.id === targetId)) {
+      await closeTab(targetId);
+    }
+  }, [openTabs, closeTab]);
 
   const toggleEdit = useCallback(async () => {
     const currentApp = appRef.current;
@@ -959,12 +1162,33 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
 
   const handleToolResult = useCallback(async (result: any) => {
     setHasToolResult(true);
-    const sc = result?.structuredContent as { checkpointId?: string; openEditor?: boolean } | undefined;
+    const sc = result?.structuredContent as {
+      checkpointId?: string;
+      title?: string;
+      surface?: "preview" | "workspace";
+      openEditor?: boolean;
+    } | undefined;
     const cpId = sc?.checkpointId;
     if (!cpId) return;
 
+    const nextSurface = sc?.surface ?? "preview";
+    const resolvedTitle = sc?.title || `diagram-${cpId.slice(0, 6)}`;
+    setSurface(nextSurface);
+    setDiagramTitle(resolvedTitle);
     checkpointIdRef.current = cpId;
     setCheckpointId(cpId);
+    setActiveCheckpointId(cpId);
+
+    if (nextSurface === "workspace") {
+      addOrUpdateTab({
+        id: cpId,
+        title: resolvedTitle,
+        updatedAt: Date.now(),
+        elementCount: 0,
+      });
+    }
+
+    const hasInputElements = Boolean(lastToolInputRef.current?.elements || lastRawElementsRef.current);
 
     try {
       const cpResult = await app.callServerTool({
@@ -973,9 +1197,20 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
       });
       const text = (cpResult.content?.[0] as any)?.text;
       if (text) {
-        const saved = JSON.parse(text) as { elements?: any[]; updatedByUser?: boolean };
+        const saved = JSON.parse(text) as { elements?: any[]; title?: string; updatedAt?: number; updatedByUser?: boolean };
         const savedEls = saved?.elements ?? [];
-        if (sc?.openEditor) {
+        const finalTitle = saved?.title || resolvedTitle;
+        setDiagramTitle(finalTitle);
+        if (nextSurface === "workspace") {
+          addOrUpdateTab({
+            id: cpId,
+            title: finalTitle,
+            updatedAt: saved?.updatedAt ?? Date.now(),
+            elementCount: savedEls.length,
+          });
+        }
+
+        if (sc?.openEditor || (nextSurface === "workspace" && !hasInputElements) || (saved?.updatedByUser && savedEls.length > 0)) {
           const prepared = saved?.updatedByUser ? savedEls : convertRawElements(savedEls);
           resetEditContext();
           captureInitialElements(prepared);
@@ -987,14 +1222,11 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
               elements: prepared,
               captureUpdate: CaptureUpdateAction.NEVER,
             });
+            if (prepared.length > 0) {
+              try { excalidrawApiRef.current.scrollToContent?.(prepared, { fitToViewport: true }); } catch {}
+            }
           }
-          setIsEditing(true);
-        } else if (saved?.updatedByUser && savedEls.length > 0) {
-          // Restore prior manual edits when reopening a previously edited conversation view
-          captureInitialElements(savedEls);
-          elementsRef.current = savedEls;
-          setElements(savedEls);
-          setUserEdits(savedEls);
+          setIsEditing(Boolean(sc?.openEditor));
         }
       } else if (sc?.openEditor) {
         resetEditContext();
@@ -1010,7 +1242,7 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
         setIsEditing(true);
       }
     }
-  }, [app]);
+  }, [app, addOrUpdateTab]);
 
   // Connect buffered pre-connect events (production) or attach handlers directly (dev mock)
   useEffect(() => {
@@ -1112,41 +1344,55 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
     }
   }, []);
 
+  const isWorkspace = surface === "workspace" && displayMode !== "fullscreen";
+
   const mainClassName = displayMode === "fullscreen"
     ? "main fullscreen"
-    : isEditing
-      ? "main editing"
-      : "main";
+    : isWorkspace
+      ? (isEditing ? "main workspace editing" : "main workspace")
+      : isEditing
+        ? "main editing"
+        : "main";
 
   const mainStyle = displayMode === "fullscreen" && containerHeight
     ? { height: containerHeight }
-    : isEditing
-      ? { height: inlineEditorHeight ? `${inlineEditorHeight}px` : "100vh" }
-      : undefined;
+    : isWorkspace
+      ? (containerHeight ? { height: containerHeight } : undefined)
+      : isEditing
+        ? { height: inlineEditorHeight ? `${inlineEditorHeight}px` : "100vh" }
+        : undefined;
 
-  return (
-    <main className={mainClassName} style={mainStyle}>
+  const canvasBody = (
+    <>
       {!isEditing && (
-        <div className="toolbar">
-          <ShareButton
-                onConfirm={async () => {
-                  await shareToExcalidraw({
-                    elements,
-                    appState: {},
-                    files: {}
-                  }, app);
-                }}
-              />
+        <>
+          {diagramTitle && !isWorkspace && (
+            <div className="preview-badge" title={diagramTitle}>
+              <ExcalidrawMiniIcon />
+              <span>{diagramTitle}</span>
+            </div>
+          )}
+          <div className="toolbar">
+            <ShareButton
+              onConfirm={async () => {
+                await shareToExcalidraw({
+                  elements,
+                  appState: {},
+                  files: {}
+                }, app);
+              }}
+            />
 
-          <button
-            className="app-button"
-            onClick={toggleEdit}
-            title="Edit diagram"
-          >
-            <span>Edit</span>
-            <ExpandIcon />
-          </button>
-        </div>
+            <button
+              className="app-button"
+              onClick={toggleEdit}
+              title="Edit diagram"
+            >
+              <span>Edit</span>
+              <ExpandIcon />
+            </button>
+          </div>
+        </>
       )}
       {/* Editor: mount hidden when ready, reveal after viewport is set */}
       {mountEditor && (
@@ -1259,19 +1505,123 @@ export function ExcalidrawAppCore({ app, bufferedEvents }: { app: App; bufferedE
       {/* SVG: stays visible until editor is fully settled */}
       {!editorSettled && (
         <div
-          onClick={undefined}
-          style={undefined}
+          style={isWorkspace ? { flex: 1, display: "flex", flexDirection: "column", minHeight: 0 } : undefined}
         >
-          <DiagramView
-            toolInput={toolInput}
-            isFinal={inputIsFinal}
-            displayMode={displayMode}
-            onElements={handleDiagramElements}
-            editedElements={userEdits ?? undefined}
-            onViewport={handleDiagramViewport}
-            loadCheckpoint={handleLoadCheckpoint}
-          />
+          {isWorkspace && userEdits && userEdits.length === 0 ? (
+            <div className="workspace-empty">
+              <span>{activeCheckpointId ? "Blank canvas — click Edit to start drawing" : "No open diagrams — click + to create one"}</span>
+              {activeCheckpointId ? (
+                <button className="app-button" onClick={toggleEdit}>Edit</button>
+              ) : (
+                <button className="app-button" onClick={createNewDiagram}>New Diagram</button>
+              )}
+            </div>
+          ) : (
+            <DiagramView
+              toolInput={toolInput}
+              isFinal={inputIsFinal}
+              displayMode={displayMode}
+              resetKey={activeCheckpointId}
+              onElements={handleDiagramElements}
+              editedElements={userEdits ?? undefined}
+              onViewport={handleDiagramViewport}
+              loadCheckpoint={handleLoadCheckpoint}
+            />
+          )}
         </div>
+      )}
+    </>
+  );
+
+  return (
+    <main className={mainClassName} style={mainStyle}>
+      {isWorkspace && (
+        <div className="workspace-tabs" role="tablist" aria-label="Excalidraw diagrams">
+          {openTabs.map((cp) => (
+            <div
+              key={cp.id}
+              className={`workspace-tab-wrap${cp.id === activeCheckpointId ? " active" : ""}`}
+            >
+              <button
+                role="tab"
+                aria-selected={cp.id === activeCheckpointId}
+                className="workspace-tab"
+                onClick={() => switchCheckpoint(cp.id)}
+                title={cp.title}
+              >
+                <ExcalidrawMiniIcon />
+                <span className="workspace-tab-title">{cp.title}</span>
+              </button>
+              <button
+                className="workspace-tab-close"
+                onClick={() => closeTab(cp.id)}
+                title={`Close ${cp.title}`}
+                aria-label={`Close ${cp.title}`}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <button
+            className="workspace-tab-new"
+            onClick={createNewDiagram}
+            title="New blank diagram"
+            aria-label="New diagram"
+          >
+            +
+          </button>
+          <div className="workspace-tabs-spacer" />
+          <div className="workspace-history-wrap">
+            <button
+              className="workspace-history-btn"
+              onClick={() => {
+                const next = !historyOpen;
+                setHistoryOpen(next);
+                if (next) refreshHistory();
+              }}
+              title="Open a diagram from previous chats"
+            >
+              <span>Recent ▾</span>
+            </button>
+            {historyOpen && (
+              <div className="workspace-history-menu" role="menu">
+                <div className="workspace-history-header">Saved diagrams</div>
+                {historyItems.length === 0 ? (
+                  <div className="workspace-history-empty">No saved diagrams</div>
+                ) : (
+                  historyItems.map((item) => (
+                    <div key={item.id} className="workspace-history-item">
+                      <button
+                        className="workspace-history-open"
+                        onClick={() => {
+                          setHistoryOpen(false);
+                          switchCheckpoint(item.id);
+                        }}
+                        title={item.title}
+                      >
+                        <ExcalidrawMiniIcon />
+                        <span className="workspace-tab-title">{item.title}</span>
+                      </button>
+                      <button
+                        className="workspace-history-del"
+                        onClick={() => deleteFromHistory(item.id)}
+                        title={`Delete ${item.title}`}
+                        aria-label={`Delete ${item.title}`}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {isWorkspace ? (
+        <div className="workspace-body">{canvasBody}</div>
+      ) : (
+        canvasBody
       )}
     </main>
   );
