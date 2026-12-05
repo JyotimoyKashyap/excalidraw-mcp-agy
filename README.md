@@ -16,12 +16,30 @@ For apps that don't yet have an official integration, you can add a custom MCP /
 
 ### Local
 
-**Option A: Download Extension**
+**Option A: Antigravity Plugin**
+
+1. Clone and build the self-contained plugin bundle:
+   ```bash
+   git clone https://github.com/JyotimoyKashyap/excalidraw-mcp-agy.git
+   cd excalidraw-mcp-agy
+   pnpm install && pnpm run package:plugin
+   ```
+2. Install the built `plugin-dist` directory under `~/.gemini/config/plugins/excalidraw` (or copy it there), then validate:
+   ```bash
+   cp -R plugin-dist ~/.gemini/config/plugins/excalidraw
+   agy plugin validate ~/.gemini/config/plugins/excalidraw
+   ```
+3. In Antigravity:
+   - Ask the agent to draw any diagram — it auto-opens in the side pane with draw-on animation.
+   - Click **Edit** to sketch/modify at full pane height, and **Done** to return to SVG preview.
+   - Use the top tab bar to switch between diagrams in the current chat, **`+`** for a blank canvas, **`×`** to close tabs, and **Recent ▾** to reopen or delete diagrams from earlier chats.
+
+**Option B: Download Extension (Claude Desktop)**
 
 1. Download `excalidraw-mcp-app.mcpb` from [Releases](https://github.com/antonpk1/excalidraw-mcp-app/releases)
 2. Double-click to install in Claude Desktop
 
-**Option B: Build from Source**
+**Option C: Build from Source (Claude Desktop)**
 
 ```bash
 git clone https://github.com/excalidraw/excalidraw-mcp.git
@@ -91,7 +109,8 @@ vercel --prod
 
 ## Credits
 
-Built with [Excalidraw](https://github.com/excalidraw/excalidraw) — a virtual whiteboard for sketching hand-drawn like diagrams.
+- Based on [excalidraw-mcp-app](https://github.com/antonpk1/excalidraw-mcp-app) by [Anton Pidkuiko](https://github.com/antonpk1).
+- Built with [Excalidraw](https://github.com/excalidraw/excalidraw) — a virtual whiteboard for sketching hand-drawn like diagrams.
 
 ## License
 
